@@ -55,6 +55,8 @@ class Processor:
 def tiny_host(convolution=False):
     model = OpenVLAForActionPrediction.__new__(OpenVLAForActionPrediction)
     nn.Module.__init__(model)
+    # Token policy defaults of OpenVLAForActionPrediction.__init__ (no optional action head).
+    model.config, model.action_head = SimpleNamespace(action_head=None), None
     model.vision_backbone = nn.Module() if convolution else nn.Identity()
     if convolution:
         model.vision_backbone.proj = nn.Conv2d(3, 8, 1)
