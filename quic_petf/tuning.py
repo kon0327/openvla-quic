@@ -72,7 +72,8 @@ def validate(model, loader, *, device, max_batches=4, description="Validation"):
 def training_settings(config):
     defaults = {"max_steps": 3, "batch_size": 1, "gradient_accumulation_steps": 1,
                 "validation_batches": 4, "learning_rate": 1e-4, "seed": 7,
-                "gradient_checkpointing": True, "max_trainable_parameters": 1000000}
+                "gradient_checkpointing": True, "max_trainable_parameters": 1000000,
+                "compound_application": "implicit-c2"}
     values = config.get("training", {})
     if set(values) - defaults.keys():
         raise ValueError(f"Unknown training fields: {sorted(set(values) - defaults.keys())}")
@@ -85,10 +86,25 @@ def training_settings(config):
             or not isinstance(defaults["learning_rate"], (int, float))
             or not math.isfinite(defaults["learning_rate"]) or defaults["learning_rate"] <= 0):
         raise ValueError("Invalid seed, gradient-checkpointing flag, or learning rate")
+    from quic_petf_vla import COMPOUND_APPLICATIONS
+    if defaults["compound_application"] not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"training.compound_application must be one of {COMPOUND_APPLICATIONS}")
     return defaults
 
 
 def train(config, output, *, fit_action_normalization=False):
+    """Train under ``training.compound_application``; the adapter artifact records it.
+
+    ``explicit-blockdiag-v1`` is several times faster with C2 on many large
+    layers; outputs differ from the default ``implicit-c2`` by BF16 rounding.
+    The previous process-wide application is restored afterwards.
+    """
+    from quic_petf_vla import use_compound_application
+    with use_compound_application(training_settings(config)["compound_application"]):
+        return _train(config, output, fit_action_normalization=fit_action_normalization)
+
+
+def _train(config, output, *, fit_action_normalization=False):
     import numpy as np
     import torch
     from tqdm.auto import tqdm
@@ -224,7 +240,8 @@ def train(config, output, *, fit_action_normalization=False):
               "baseline_validation": baseline, "adapter_validation": final, "host_identity": identity,
               "normalization_contract": normalization, "target_manifest": selection, "runtime": runtime,
               "identity_logit_max_absolute_error": 0.0, "reload_logit_max_absolute_error": 0.0,
-              "adapter_path": str(output / "adapter")}
+              "adapter_path": str(output / "adapter"),
+              "compound_application": settings["compound_application"]}
     write_json(output / "result.json", result)
     return result
 

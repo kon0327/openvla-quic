@@ -166,6 +166,60 @@ class StandaloneTests(unittest.TestCase):
                 self.assertNotIn('tensorflow', set(sys.modules) - already_imported)
                 self.assertNotIn('ovlab_core', set(sys.modules) - already_imported)
 
+    def test_compound_application_is_trained_recorded_and_restored(self):
+        from quic_petf.host import apply_action_normalization
+        from quic_petf.runtime import load_policy
+        from quic_petf.tuning import train, evaluate
+        from quic_petf_vla import IMPLICIT_C2, EXPLICIT_BLOCKDIAG, compound_application, set_compound_application
+        torch.manual_seed(13)
+        pristine = tiny_host()
+        inventory = [{'name': 'projector.fc2', 'in_features': 3, 'out_features': 512, 'used_in_policy': True}]
+        def load(host, training=False):
+            model = copy.deepcopy(pristine)
+            apply_action_normalization(model, host)
+            return model, Processor(), {'device': 'cpu'}
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            config = {'host': {'device': 'cpu', 'unnorm_key': 'robot'},
+                      'data': {'manifest': str(self.create_data(root))},
+                      'targets': {'projector.fc2': {'orders': [1, 2], 'block_count': 1, 'base_size': 4}},
+                      'training': {'max_steps': 2, 'learning_rate': .01, 'validation_batches': 1,
+                                   'gradient_checkpointing': False, 'compound_application': EXPLICIT_BLOCKDIAG}}
+            try:
+                with patch('quic_petf.host.load_host', side_effect=load), \
+                     patch('quic_petf.host.checkpoint_identity',
+                           return_value={'checkpoint_id': 'tiny', 'checkpoint_sha256': 'a' * 64}), \
+                     patch('quic_petf.host.layer_inventory', return_value=(inventory, 0)):
+                    result = train(config, root / 'run')
+                    self.assertEqual(compound_application(), IMPLICIT_C2)   # restored after training
+                    self.assertEqual(result['compound_application'], EXPLICIT_BLOCKDIAG)
+                    saved = json.loads((root / 'run/adapter/adapter.json').read_text())
+                    self.assertEqual(saved['compound_application'], EXPLICIT_BLOCKDIAG)
+                    restored = evaluate(config, root / 'run/adapter', root / 'evaluation')
+                    self.assertEqual(restored, result['adapter_validation'])
+                    policy = load_policy(config['host'], root / 'run/adapter')
+                    self.assertEqual(policy.runtime['compound_application'], EXPLICIT_BLOCKDIAG)
+                    with self.assertRaisesRegex(ValueError, 'compound_application'):
+                        train({**config, 'training': {**config['training'], 'compound_application': 'fast'}},
+                              root / 'invalid')
+            finally:
+                set_compound_application(IMPLICIT_C2)
+
+    def test_adapter_compound_application_sources_and_crop_runtime(self):
+        from quic_petf.runtime import adapter_compound_application, require_center_crop_runtime
+        self.assertEqual(adapter_compound_application({}), 'implicit-c2')
+        self.assertEqual(adapter_compound_application({'compound_application': 'explicit-blockdiag-v1'}),
+                         'explicit-blockdiag-v1')
+        bridge = {'metadata': {'implementation': {'compound_application': 'explicit-blockdiag-v1'}}}
+        self.assertEqual(adapter_compound_application(bridge), 'explicit-blockdiag-v1')
+        with self.assertRaisesRegex(ValueError, 'unknown'):
+            adapter_compound_application({'compound_application': 'fast'})
+        require_center_crop_runtime({'center_crop': False})
+        with patch('importlib.util.find_spec', return_value=None):
+            require_center_crop_runtime({})
+            with self.assertRaisesRegex(ImportError, 'rlds'):
+                require_center_crop_runtime({'center_crop': True})
+
     def test_mixed_conv_linear_training_and_reload_with_frozen_host(self):
         from quic_petf.host import module_inventory
         from quic_petf.tuning import train

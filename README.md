@@ -26,7 +26,7 @@ episodes. It does not install TensorFlow, LIBERO, Robosuite, or MuJoCo. Install
 extras for the workflows you use:
 
 ```bash
-python -m pip install '.[serve]'  # FastAPI / Uvicorn
+python -m pip install '.[serve]'  # FastAPI / Uvicorn (add 'rlds' for center-crop hosts)
 python -m pip install '.[rlds]'   # TFDS / OXE episode preparation and TF crop
 python -m pip install '.[train]'  # RLDS plus the preserved upstream LoRA tuner
 ```
@@ -141,6 +141,18 @@ Without `--fit-action-normalization`, training freezes host statistics. The flag
 fits only training episodes; held-out episodes never contribute. Whole-episode
 splits, frame hashes, masked action-token labels, identity initialization, frozen
 base weights, finite adapter gradients, and exact save/reload logits are checked.
+`training.compound_application` selects how the compound rotations are applied:
+`implicit-c2` (default) or `explicit-blockdiag-v1`, which builds each block's
+rotation once and applies it with one BF16 GEMM. With C2 on all Linear layers of
+OpenVLA-7B the explicit path trained 5.2x faster; outputs differ by BF16
+rounding. The adapter records the choice, and `load_policy` (hence `evaluate`,
+`predict` and `serve`) applies the recorded one process-wide, so one process
+serves adapters of a single application.
+
+Hosts with `center_crop` (the LIBERO-finetuned OpenVLA checkpoints) apply the
+TensorFlow crop of the original evaluation. `load_policy` refuses to start
+without TensorFlow; install the `rlds` extra or `tensorflow-cpu==2.15.0`.
+
 The current standalone tuner is single-process and adapter-only. It supports
 neither quantized hosts nor active LoRA wrappers. Validation is teacher-forced;
 rollout success belongs to the optional environment experiment.
