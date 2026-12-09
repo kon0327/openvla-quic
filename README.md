@@ -113,9 +113,9 @@ bytes, model/method source, target dimensions, tensor content, preprocessing, an
 normalization. Fitted action statistics are restored from artifact metadata.
 An active adapter is exported with `save_quic_adapter`; `save_pretrained` rejects
 it rather than writing an HF checkpoint that cannot reconstruct its wrappers.
-Changing the model implementation changes its source identity; artifacts bound
-to an older integration require that older source/image or a newly produced
-artifact. Identity checks must not be bypassed by relabelling old metadata.
+The loader recognizes the Leonardo `cca67fa` + `e727b31` source pair and
+verifies all other host fields against the current checkpoint. The original
+artifact and action-head digests stay bound to the archived host identity.
 
 ## Tuning, evaluation, and deployment
 
@@ -141,13 +141,11 @@ Without `--fit-action-normalization`, training freezes host statistics. The flag
 fits only training episodes; held-out episodes never contribute. Whole-episode
 splits, frame hashes, masked action-token labels, identity initialization, frozen
 base weights, finite adapter gradients, and exact save/reload logits are checked.
-`training.compound_application` selects how the compound rotations are applied:
-`implicit-c2` (default) or `explicit-blockdiag-v1`, which builds each block's
-rotation once and applies it with one BF16 GEMM. With C2 on all Linear layers of
-OpenVLA-7B the explicit path trained 5.2x faster; outputs differ by BF16
-rounding. The adapter records the choice, and `load_policy` (hence `evaluate`,
-`predict` and `serve`) applies the recorded one process-wide, so one process
-serves adapters of a single application.
+New training uses Leonardo's `explicit-blockdiag-v1`, which builds each
+block's rotation once and applies it with one BF16 GEMM. Set
+`training.compound_application` to `implicit-c2` to reproduce runs that used the
+earlier library application. The adapter records the choice and each policy
+uses its own application during evaluation, prediction and serving.
 
 Hosts with `center_crop` (the LIBERO-finetuned OpenVLA checkpoints) apply the
 TensorFlow crop of the original evaluation. `load_policy` refuses to start

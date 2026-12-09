@@ -73,7 +73,7 @@ def training_settings(config):
     defaults = {"max_steps": 3, "batch_size": 1, "gradient_accumulation_steps": 1,
                 "validation_batches": 4, "learning_rate": 1e-4, "seed": 7,
                 "gradient_checkpointing": True, "max_trainable_parameters": 1000000,
-                "compound_application": "implicit-c2"}
+                "compound_application": "explicit-blockdiag-v1"}
     values = config.get("training", {})
     if set(values) - defaults.keys():
         raise ValueError(f"Unknown training fields: {sorted(set(values) - defaults.keys())}")
@@ -95,9 +95,8 @@ def training_settings(config):
 def train(config, output, *, fit_action_normalization=False):
     """Train under ``training.compound_application``; the adapter artifact records it.
 
-    ``explicit-blockdiag-v1`` is several times faster with C2 on many large
-    layers; outputs differ from the default ``implicit-c2`` by BF16 rounding.
-    The previous process-wide application is restored afterwards.
+    ``explicit-blockdiag-v1`` is the default for new training. Select
+    ``implicit-c2`` to reproduce runs that used the earlier library application.
     """
     from quic_petf_vla import use_compound_application
     with use_compound_application(training_settings(config)["compound_application"]):
@@ -247,6 +246,7 @@ def _train(config, output, *, fit_action_normalization=False):
 
 
 def evaluate(config, adapter, output):
+    from quic_petf_vla import use_compound_application
     from .runtime import load_policy
     from .data import EpisodeDataset, read_manifest
     policy = load_policy(config["host"], adapter)
@@ -256,7 +256,9 @@ def evaluate(config, adapter, output):
                              action_head=policy.host.get("action_head"))
     settings = training_settings(config)
     loader = make_loader(dataset, policy.processor, settings["batch_size"])
-    result = validate(policy.model, loader, device=policy.host.get("device", "cuda:0"), max_batches=settings["validation_batches"])
+    with use_compound_application(policy.compound_application):
+        result = validate(policy.model, loader, device=policy.host.get("device", "cuda:0"),
+                          max_batches=settings["validation_batches"])
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     write_json(output / "result.json", result)

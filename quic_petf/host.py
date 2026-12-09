@@ -309,13 +309,14 @@ def load_host(host, training=False):
 
 
 class OpenVLAQuICPolicy:
-    def __init__(self, model, processor, host, baseline=False):
+    def __init__(self, model, processor, host, baseline=False, *, compound_application=None):
         self.model, self.processor, self.host = model, processor, host
         self.baseline = baseline
+        self.compound_application = compound_application
 
     def predict(self, image, instruction):
         from contextlib import nullcontext
-        from quic_petf_vla import disabled_adapters
+        from quic_petf_vla import disabled_adapters, use_compound_application
         pil_image = Image.fromarray(image).convert("RGB")
         if self.host.get("center_crop", False):
             disable_tensorflow_gpu()
@@ -342,5 +343,7 @@ class OpenVLAQuICPolicy:
         inputs = inputs.to(self.host.get("device", "cuda:0"), dtype=self.model.dtype)
         self.model.eval()
         context = disabled_adapters(self.model) if self.baseline else nullcontext()
-        with context, torch.inference_mode():
+        application = (use_compound_application(self.compound_application)
+                       if self.compound_application is not None else nullcontext())
+        with context, application, torch.inference_mode():
             return self.model.predict_action(**inputs, unnorm_key=self.host["unnorm_key"], do_sample=False)

@@ -207,6 +207,8 @@ class StandaloneTests(unittest.TestCase):
 
     def test_adapter_compound_application_sources_and_crop_runtime(self):
         from quic_petf.runtime import adapter_compound_application, require_center_crop_runtime
+        from quic_petf.tuning import training_settings
+        self.assertEqual(training_settings({})['compound_application'], 'explicit-blockdiag-v1')
         self.assertEqual(adapter_compound_application({}), 'implicit-c2')
         self.assertEqual(adapter_compound_application({'compound_application': 'explicit-blockdiag-v1'}),
                          'explicit-blockdiag-v1')
@@ -219,6 +221,18 @@ class StandaloneTests(unittest.TestCase):
             require_center_crop_runtime({})
             with self.assertRaisesRegex(ImportError, 'rlds'):
                 require_center_crop_runtime({'center_crop': True})
+
+    def test_leonardo_artifact_checks_every_non_runtime_identity_field(self):
+        from quic_petf.runtime import _LEONARDO_SOURCE, bound_adapter_host_identity
+
+        current = {'checkpoint_sha256': 'a' * 64, 'source_sha256': 'b' * 64,
+                   'normalization_contract_sha256': 'c' * 64,
+                   'integration_source_sha256': 'd' * 64, 'quic_method_sha256': 'e' * 64}
+        archived = {**current, **_LEONARDO_SOURCE}
+        self.assertEqual(bound_adapter_host_identity(archived, current), archived)
+        for field in current:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'host identity'):
+                bound_adapter_host_identity({**archived, field: 'f' * 64}, current)
 
     def test_mixed_conv_linear_training_and_reload_with_frozen_host(self):
         from quic_petf.host import module_inventory

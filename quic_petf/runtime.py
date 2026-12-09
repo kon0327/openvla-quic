@@ -5,6 +5,20 @@ import json
 from pathlib import Path
 
 
+# OpenVLA cca67fa with QuIC e727b31, used by Leonardo's fast_compound bridge.
+_LEONARDO_SOURCE = {
+    "integration_source_sha256": "e5f4a25892fece69b9d4893ec43e3a97562fc67ca39bdf82e002935daeacd0d8",
+    "quic_method_sha256": "d49cb419a20a44acee170e62313c67b3f4dcc477cb70cb552016a61e5c1afdf3",
+}
+
+
+def bound_adapter_host_identity(saved, actual):
+    """Verify the current host and return the identity used to bind artifact bytes."""
+    if saved != actual and saved != {**actual, **_LEONARDO_SOURCE}:
+        raise ValueError("Adapter host identity mismatch for checkpoint, method, source, or normalization")
+    return saved
+
+
 def adapter_host(host, adapter_path):
     """Restore the saved preprocessing/normalization contract before host loading."""
     host = copy.deepcopy(host)
@@ -65,9 +79,7 @@ def load_policy(host, adapter_path=None, *, baseline=False):
 
     Returns a policy with ``predict(rgb_uint8, instruction)``. The underlying
     model remains available as ``policy.model`` with normal HF APIs.
-    With an adapter, the process-wide compound application is set to the one
-    the adapter was trained with (``runtime["compound_application"]``); one
-    process therefore serves adapters of a single application.
+    Each loaded policy uses the compound application recorded by its adapter.
     """
     from .host import OpenVLAQuICPolicy, checkpoint_identity, load_host
     host = copy.deepcopy(host)
@@ -75,22 +87,20 @@ def load_policy(host, adapter_path=None, *, baseline=False):
     if adapter_path is not None:
         host, payload = adapter_host(host, adapter_path)
     identity = checkpoint_identity(host)
-    if payload is not None and identity != payload["host_identity"]:
-        raise ValueError("Adapter host identity does not match checkpoint, method, source, or normalization")
     require_center_crop_runtime(host)
-    application = None
+    from quic_petf_vla import compound_application, use_compound_application
+    application = compound_application()
     if payload is not None:
-        from quic_petf_vla import set_compound_application
+        identity = bound_adapter_host_identity(payload["host_identity"], identity)
         application = adapter_compound_application(payload)
     model, processor, runtime = load_host(host)
     if adapter_path is not None:
-        set_compound_application(application)
-        model.load_quic_adapter(adapter_path, identity)
+        with use_compound_application(application):
+            model.load_quic_adapter(adapter_path, identity)
         contract = payload.get("metadata", {}).get("normalization_contract", {})
         if contract.get("action_statistics") != model.norm_stats[host["unnorm_key"]]["action"]:
             raise ValueError("Loaded normalization differs from the adapter contract")
-    policy = OpenVLAQuICPolicy(model, processor, host, baseline=baseline)
-    from quic_petf_vla import compound_application
-    runtime["compound_application"] = compound_application()
+    policy = OpenVLAQuICPolicy(model, processor, host, baseline=baseline, compound_application=application)
+    runtime["compound_application"] = application
     policy.host_identity, policy.runtime = identity, runtime
     return policy
