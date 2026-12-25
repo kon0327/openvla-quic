@@ -1,5 +1,6 @@
 """Standalone adapter-only tuning and finite teacher-forced validation."""
 
+from contextlib import contextmanager
 import copy
 import hashlib
 import itertools
@@ -110,14 +111,29 @@ def enable_deterministic_attention(host):
     torch.backends.cuda.enable_math_sdp(True)
 
 
+@contextmanager
+def training_compound_application(name):
+    """Select the compound application process-wide for one training run and restore it afterwards.
+
+    Gradient-checkpoint recomputation runs in the autograd engine's thread (the CUDA device thread
+    during GPU training), which does not see a context-scoped ``use_compound_application``: the
+    recomputed forward would take the default application and fail with a CheckpointError.
+    """
+    from quic_petf_vla import set_compound_application
+    previous = set_compound_application(name)
+    try:
+        yield name
+    finally:
+        set_compound_application(previous)
+
+
 def train(config, output, *, fit_action_normalization=False):
     """Train under ``training.compound_application``; the adapter artifact records it.
 
     ``explicit-blockdiag-v1`` is the default for new training. Select
     ``implicit-c2`` to reproduce runs that used the earlier library application.
     """
-    from quic_petf_vla import use_compound_application
-    with use_compound_application(training_settings(config)["compound_application"]):
+    with training_compound_application(training_settings(config)["compound_application"]):
         return _train(config, output, fit_action_normalization=fit_action_normalization)
 
 

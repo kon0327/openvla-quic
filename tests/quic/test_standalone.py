@@ -205,6 +205,36 @@ class StandaloneTests(unittest.TestCase):
             finally:
                 set_compound_application(IMPLICIT_C2)
 
+    def test_training_application_reaches_recomputation_in_another_thread(self):
+        # GPU backward (and so gradient-checkpoint recomputation) runs in the autograd device thread; a fresh
+        # thread has the same view of context variables, so this reproduces it on CPU.
+        import threading
+        from torch.utils.checkpoint import checkpoint
+        from quic_petf.tuning import training_compound_application
+        from quic_petf_vla import AdapterConfig, EXPLICIT_BLOCKDIAG, IMPLICIT_C2, compound_application, inject
+        torch.manual_seed(5)
+        model = nn.Sequential(nn.Linear(3, 64))
+        inject(model, {'0': AdapterConfig(orders=(1, 2), block_count=2, base_size=4)})
+        seen, errors = [], []
+        forward = model[0].forward
+        def spy(*args, **kwargs):
+            seen.append(compound_application())
+            return forward(*args, **kwargs)
+        model[0].forward = spy
+        def backward(loss):
+            try:
+                loss.backward()
+            except Exception as error:
+                errors.append(error)
+        with training_compound_application(EXPLICIT_BLOCKDIAG):
+            loss = checkpoint(model, torch.randn(2, 3), use_reentrant=False).square().sum()
+            thread = threading.Thread(target=backward, args=(loss,))
+            thread.start()
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(seen, [EXPLICIT_BLOCKDIAG, EXPLICIT_BLOCKDIAG])   # forward and recomputation
+        self.assertEqual(compound_application(), IMPLICIT_C2)
+
     def test_adapter_compound_application_sources_and_crop_runtime(self):
         from quic_petf.runtime import adapter_compound_application, require_center_crop_runtime
         from quic_petf.tuning import training_settings
