@@ -12,11 +12,53 @@ _LEONARDO_SOURCE = {
 }
 
 
+# OpenVLA 8ee913f with QuIC 7aa4904: the same artifacts and numerics; this source only scoped the adapter's
+# compound application to loading and predict(), so direct model calls ran in the process default.
+_SCOPED_APPLICATION_SOURCE = {
+    "integration_source_sha256": "a1912b393cae6e5b689949c831a4529bfceb0bef53a9c5acff78d1d3eb602cd3",
+}
+_COMPATIBLE_SOURCES = (_LEONARDO_SOURCE, _SCOPED_APPLICATION_SOURCE)
+
+
 def bound_adapter_host_identity(saved, actual):
     """Verify the current host and return the identity used to bind artifact bytes."""
-    if saved != actual and saved != {**actual, **_LEONARDO_SOURCE}:
+    if saved != actual and all(saved != {**actual, **source} for source in _COMPATIBLE_SOURCES):
         raise ValueError("Adapter host identity mismatch for checkpoint, method, source, or normalization")
     return saved
+
+
+_BOUND_OPERATOR = None
+
+
+def bind_compound_application(model, application):
+    """Run every QuIC adapter of ``model`` in ``application``, whatever the caller's context.
+
+    The application is a property of the trained adapter. Bound to its operators it also holds for direct
+    ``model(...)`` and submodule calls, HF ``generate``, merged weights and gradient-checkpoint recomputation
+    in other threads, where a context-scoped selection is not visible. Returns the number of bound operators.
+    """
+    global _BOUND_OPERATOR
+    from quic_petf_vla import COMPOUND_APPLICATIONS, CompoundOperator, use_compound_application
+    if application not in COMPOUND_APPLICATIONS:
+        raise ValueError(f"compound application must be one of {COMPOUND_APPLICATIONS}")
+    if _BOUND_OPERATOR is None:
+        class BoundCompoundOperator(CompoundOperator):
+            """A CompoundOperator that always applies its rotations with ``bound_compound_application``."""
+
+            def forward(self, values):
+                with use_compound_application(self.bound_compound_application):
+                    return super().forward(values)
+
+        BoundCompoundOperator.__module__, BoundCompoundOperator.__qualname__ = __name__, "_BoundCompoundOperator"
+        globals()["_BoundCompoundOperator"] = _BOUND_OPERATOR = BoundCompoundOperator
+    count = 0
+    for module in model.modules():
+        if isinstance(module, CompoundOperator):
+            if type(module) is CompoundOperator:
+                module.__class__ = _BOUND_OPERATOR
+            module.bound_compound_application = application
+            count += 1
+    return count
 
 
 def adapter_host(host, adapter_path):
@@ -79,7 +121,8 @@ def load_policy(host, adapter_path=None, *, baseline=False):
 
     Returns a policy with ``predict(rgb_uint8, instruction)``. The underlying
     model remains available as ``policy.model`` with normal HF APIs.
-    Each loaded policy uses the compound application recorded by its adapter.
+    Each loaded policy uses the compound application recorded by its adapter,
+    bound to its QuIC operators, so direct ``policy.model`` calls use it too.
     """
     from .host import OpenVLAQuICPolicy, checkpoint_identity, load_host
     host = copy.deepcopy(host)
@@ -97,6 +140,7 @@ def load_policy(host, adapter_path=None, *, baseline=False):
     if adapter_path is not None:
         with use_compound_application(application):
             model.load_quic_adapter(adapter_path, identity)
+        bind_compound_application(model, application)
         contract = payload.get("metadata", {}).get("normalization_contract", {})
         if contract.get("action_statistics") != model.norm_stats[host["unnorm_key"]]["action"]:
             raise ValueError("Loaded normalization differs from the adapter contract")

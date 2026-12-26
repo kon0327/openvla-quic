@@ -199,6 +199,18 @@ class StandaloneTests(unittest.TestCase):
                     self.assertEqual(restored, result['adapter_validation'])
                     policy = load_policy(config['host'], root / 'run/adapter')
                     self.assertEqual(policy.runtime['compound_application'], EXPLICIT_BLOCKDIAG)
+                    # A direct submodule call outside predict() uses the adapter's application, even inside
+                    # another selection.
+                    from quic_petf_vla import use_compound_application
+                    from quic_petf_vla.adapter import CompoundOperator
+                    seen, original = [], CompoundOperator.forward
+                    def spy(operator, values):
+                        seen.append(compound_application())
+                        return original(operator, values)
+                    with patch.object(CompoundOperator, 'forward', spy), use_compound_application(IMPLICIT_C2), \
+                            torch.no_grad():
+                        policy.model.projector.fc2(torch.randn(2, 3))
+                    self.assertEqual(seen, [EXPLICIT_BLOCKDIAG])
                     with self.assertRaisesRegex(ValueError, 'compound_application'):
                         train({**config, 'training': {**config['training'], 'compound_application': 'fast'}},
                               root / 'invalid')
@@ -235,6 +247,50 @@ class StandaloneTests(unittest.TestCase):
         self.assertEqual(seen, [EXPLICIT_BLOCKDIAG, EXPLICIT_BLOCKDIAG])   # forward and recomputation
         self.assertEqual(compound_application(), IMPLICIT_C2)
 
+    def test_bound_application_holds_without_context_in_recomputation_and_copies(self):
+        import threading
+        from torch.utils.checkpoint import checkpoint
+        from quic_petf.runtime import bind_compound_application
+        from quic_petf_vla import AdapterConfig, EXPLICIT_BLOCKDIAG, IMPLICIT_C2, compound_application, inject
+        from quic_petf_vla.adapter import CompoundOperator
+        torch.manual_seed(6)
+        model = nn.Sequential(nn.Linear(3, 64), nn.Linear(64, 64))
+        inject(model, {'0': AdapterConfig(orders=(1, 2), block_count=2, base_size=4),
+                       '1': AdapterConfig(orders=(1, 2), block_count=2, base_size=4)})
+        values = torch.randn(2, 3)
+        with torch.no_grad():
+            from quic_petf_vla import use_compound_application
+            for parameter in model.parameters():
+                if parameter.requires_grad:
+                    parameter.add_(0.1 * torch.randn_like(parameter))
+            with use_compound_application(EXPLICIT_BLOCKDIAG):
+                expected = model(values)
+        self.assertEqual(bind_compound_application(model, EXPLICIT_BLOCKDIAG), 2)
+        self.assertEqual(bind_compound_application(model, EXPLICIT_BLOCKDIAG), 2)   # idempotent
+        seen, errors, original = [], [], CompoundOperator.forward
+        def spy(operator, values):
+            seen.append(compound_application())
+            return original(operator, values)
+        def backward(loss):
+            try:
+                loss.backward()
+            except Exception as error:
+                errors.append(error)
+        with patch.object(CompoundOperator, 'forward', spy):
+            with torch.no_grad():
+                self.assertTrue(torch.equal(model(values), expected))
+                self.assertTrue(torch.equal(copy.deepcopy(model)(values), expected))
+            loss = checkpoint(model, values, use_reentrant=False).square().sum()
+            thread = threading.Thread(target=backward, args=(loss,))
+            thread.start()
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(set(seen), {EXPLICIT_BLOCKDIAG})
+        self.assertEqual(len(seen), 2 * 4)   # 2 operators x (plain, copy, checkpointed forward, recomputation)
+        self.assertEqual(compound_application(), IMPLICIT_C2)
+        with self.assertRaisesRegex(ValueError, 'compound application'):
+            bind_compound_application(model, 'fast')
+
     def test_adapter_compound_application_sources_and_crop_runtime(self):
         from quic_petf.runtime import adapter_compound_application, require_center_crop_runtime
         from quic_petf.tuning import training_settings
@@ -252,17 +308,23 @@ class StandaloneTests(unittest.TestCase):
             with self.assertRaisesRegex(ImportError, 'rlds'):
                 require_center_crop_runtime({'center_crop': True})
 
-    def test_leonardo_artifact_checks_every_non_runtime_identity_field(self):
-        from quic_petf.runtime import _LEONARDO_SOURCE, bound_adapter_host_identity
+    def test_compatible_artifact_sources_check_every_non_runtime_identity_field(self):
+        from quic_petf.runtime import _COMPATIBLE_SOURCES, _LEONARDO_SOURCE, _SCOPED_APPLICATION_SOURCE
+        from quic_petf.runtime import bound_adapter_host_identity
 
+        self.assertEqual(_COMPATIBLE_SOURCES, (_LEONARDO_SOURCE, _SCOPED_APPLICATION_SOURCE))
         current = {'checkpoint_sha256': 'a' * 64, 'source_sha256': 'b' * 64,
                    'normalization_contract_sha256': 'c' * 64,
                    'integration_source_sha256': 'd' * 64, 'quic_method_sha256': 'e' * 64}
-        archived = {**current, **_LEONARDO_SOURCE}
-        self.assertEqual(bound_adapter_host_identity(archived, current), archived)
-        for field in current:
-            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'host identity'):
-                bound_adapter_host_identity({**archived, field: 'f' * 64}, current)
+        for source in _COMPATIBLE_SOURCES:
+            archived = {**current, **source}
+            self.assertEqual(bound_adapter_host_identity(archived, current), archived)
+            for field in current:
+                if field in source and source is _SCOPED_APPLICATION_SOURCE:
+                    continue   # this source pins only the integration digest
+                with self.subTest(source=sorted(source), field=field), \
+                        self.assertRaisesRegex(ValueError, 'host identity'):
+                    bound_adapter_host_identity({**archived, field: 'f' * 64}, current)
 
     def test_mixed_conv_linear_training_and_reload_with_frozen_host(self):
         from quic_petf.host import module_inventory

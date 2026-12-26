@@ -113,8 +113,9 @@ bytes, model/method source, target dimensions, tensor content, preprocessing, an
 normalization. Fitted action statistics are restored from artifact metadata.
 An active adapter is exported with `save_quic_adapter`; `save_pretrained` rejects
 it rather than writing an HF checkpoint that cannot reconstruct its wrappers.
-The loader recognizes the Leonardo `cca67fa` + `e727b31` source pair and
-verifies all other host fields against the current checkpoint. The original
+The loader recognizes the Leonardo `cca67fa` + `e727b31` source pair and the
+`8ee913f` integration source (same artifacts and numerics) and verifies all
+other host fields against the current checkpoint. The original
 artifact and action-head digests stay bound to the archived host identity.
 
 ## Tuning, evaluation, and deployment
@@ -145,7 +146,9 @@ New training uses Leonardo's `explicit-blockdiag-v1`, which builds each
 block's rotation once and applies it with one BF16 GEMM. Set
 `training.compound_application` to `implicit-c2` to reproduce runs that used the
 earlier library application. The adapter records the choice and each policy
-uses its own application during evaluation, prediction and serving.
+uses its own application during evaluation, prediction and serving. It is bound
+to the policy's QuIC operators, so direct `policy.model` calls, merged weights
+and recomputation in other threads use it as well.
 
 Hosts with `center_crop` (the LIBERO-finetuned OpenVLA checkpoints) apply the
 TensorFlow crop of the original evaluation. `load_policy` refuses to start
